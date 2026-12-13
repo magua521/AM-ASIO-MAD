@@ -5,15 +5,14 @@
 #include <windows.h>
 #include <audioclient.h>
 
-#include <array>
 #include <cstdint>
-#include <string_view>
+#include <type_traits>
 
 namespace ammod::ipc {
 
 inline constexpr std::uint32_t kMagic = 0x50494D41; // "AMIP" little-endian
-inline constexpr std::uint16_t kProtocolMajor = 1;
-inline constexpr std::uint16_t kProtocolMinor = 0;
+inline constexpr std::uint16_t kProtocolMajor = 2;
+inline constexpr std::uint16_t kProtocolMinor = 2;
 inline constexpr std::size_t kEndpointIdChars = 256;
 inline constexpr std::size_t kEndpointNameChars = 128;
 inline constexpr std::size_t kFormatChars = 160;
@@ -42,6 +41,8 @@ enum class MessageType : std::uint16_t {
     // Message layout is deliberately reused: `detail` carries the action and
     // `generation` carries the seek gesture epoch.
     TransportIntent = 9,
+    SetHardwareBuffer = 10,
+    SetAllowResampling = 11,
 };
 
 enum class RuntimeState : std::uint16_t {
@@ -81,6 +82,8 @@ enum class ErrorCategory : std::uint16_t {
     Internal,
     UnsupportedLocalInt32,
     BitPerfectFormatUnavailable,
+    ExclusiveFormatUnavailable,
+    EndpointDrainTimeout,
 };
 
 #pragma pack(push, 1)
@@ -91,6 +94,9 @@ struct Message {
     MessageType type{MessageType::Invalid};
     Role role{Role::Unknown};
     std::uint32_t bytes{sizeof(Message)};
+    // Since 2.2, Broker StatusChanged carries a stable intent/connection token
+    // here. Agent StatusChanged/AttemptFailed must echo it. Command request IDs
+    // retain their existing meaning. The wire size and offsets are unchanged.
     GUID requestId{};
     FILETIME timestampUtc{};
     std::uint32_t senderPid{};
@@ -100,8 +106,11 @@ struct Message {
     RuntimeState state{RuntimeState::Off};
     ErrorCategory error{ErrorCategory::None};
     HRESULT hresult{S_OK};
+    std::uint32_t hardwareBufferMs{20};
     std::uint8_t enabledIntent{};
-    std::uint8_t reserved[7]{};
+    // Protocol 2.1 uses a formerly reserved byte; 2.0 peers leave this false.
+    std::uint8_t allowResampling{};
+    std::uint8_t reserved[6]{};
     wchar_t endpointId[kEndpointIdChars]{};
     wchar_t endpointName[kEndpointNameChars]{};
     wchar_t format[kFormatChars]{};
@@ -110,6 +119,7 @@ struct Message {
 #pragma pack(pop)
 
 static_assert(std::is_trivially_copyable_v<Message>);
+static_assert(sizeof(Message) == 1680, "Keep the protocol 2.x wire layout stable");
 static_assert(sizeof(Message) < 4096);
 
 inline bool IsValid(const Message& message) noexcept {
@@ -125,6 +135,10 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
         return ErrorCategory::UnsupportedLocalInt32;
     case ammod::audio::kBitPerfectFormatUnavailable:
         return ErrorCategory::BitPerfectFormatUnavailable;
+    case ammod::audio::kExclusiveFormatUnavailable:
+        return ErrorCategory::ExclusiveFormatUnavailable;
+    case ammod::audio::kEndpointDrainTimeout: return ErrorCategory::EndpointDrainTimeout;
+    case HRESULT_FROM_WIN32(ERROR_TIMEOUT): return ErrorCategory::Timeout;
     case AUDCLNT_E_UNSUPPORTED_FORMAT: return ErrorCategory::FormatUnsupported;
     case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: return ErrorCategory::ExclusiveNotAllowed;
     case AUDCLNT_E_DEVICE_IN_USE: return ErrorCategory::DeviceInUse;
@@ -136,25 +150,5 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     }
 }
 
-inline std::wstring_view MessageKey(ErrorCategory category) noexcept {
-    switch (category) {
-    case ErrorCategory::None: return L"none";
-    case ErrorCategory::UnsupportedLocalInt32: return L"unsupported_local_int32";
-    case ErrorCategory::BitPerfectFormatUnavailable:
-        return L"bit_perfect_format_unavailable";
-    case ErrorCategory::FormatUnsupported: return L"format_unsupported";
-    case ErrorCategory::ExclusiveNotAllowed: return L"exclusive_not_allowed";
-    case ErrorCategory::DeviceInUse: return L"device_in_use";
-    case ErrorCategory::DeviceChanged: return L"device_changed";
-    case ErrorCategory::DeviceInvalidated: return L"device_invalidated";
-    case ErrorCategory::AudioServiceUnavailable: return L"audio_service_unavailable";
-    case ErrorCategory::BufferSizeNotAligned: return L"buffer_size_not_aligned";
-    case ErrorCategory::EndpointUnavailable: return L"endpoint_unavailable";
-    case ErrorCategory::HookLoadFailed: return L"hook_load_failed";
-    case ErrorCategory::PipeUnavailable:
-    case ErrorCategory::BrokerUnavailable: return L"broker_unavailable";
-    default: return L"initialization_error";
-    }
-}
 
 } // namespace ammod::ipc

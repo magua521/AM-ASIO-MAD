@@ -1,10 +1,12 @@
 #include "AsioExclusiveSink.h"
 
 #include "../AudioErrors.h"
+#include "../ProcessLifetime.h"
 
 #include <objbase.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <new>
 #include <string>
@@ -16,17 +18,10 @@ namespace {
 // here. The coordinator owns exactly one sink at a time.
 std::atomic<AsioExclusiveSink*> g_activeSink{nullptr};
 
-// ASIO errors are small negative integers. They are passed through as HRESULT
-// so the existing lifecycle log prints the original driver code unchanged.
 HRESULT HResultFromAsio(asio::ASIOError error) noexcept {
     return error == asio::ASE_OK ? S_OK : static_cast<HRESULT>(error);
 }
 
-// ASIO reports a granularity of -1 when the buffer size must be a power of two,
-// a value greater than one when it must be a multiple, and 0 when any size in
-// range is accepted. The requested period is a 50 ms frame count, so the size
-// is rounded down: a smaller buffer drains less per callback and stays closer
-// to the prebuffer the runtime already maintains.
 std::uint32_t ChooseBufferSize(std::uint32_t requested, long minSize, long maxSize,
                                long granularity) noexcept {
     if (requested == 0) return 0;
@@ -59,6 +54,7 @@ AsioExclusiveSink::~AsioExclusiveSink() {
 
 HRESULT AsioExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     Close();
+    if (ammod::ProcessExiting()) return E_ABORT;
     config_ = config;
     NotifyLifecycle(WasapiSinkLifecycleEvent::OpenEnter, S_OK);
 
@@ -69,10 +65,14 @@ HRESULT AsioExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     underruns_.store(0, std::memory_order_release);
     getBufferFailures_.store(0, std::memory_order_release);
     releaseBufferFailures_.store(0, std::memory_order_release);
+    clientStarts_.store(0, std::memory_order_release);
     lastError_.store(S_OK, std::memory_order_release);
     waitingForSource_.store(false, std::memory_order_release);
     resumeBlocked_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
+    endOfStreamComplete_.store(false, std::memory_order_release);
+    eosDrainCallbacksRemaining_.store(0, std::memory_order_release);
+    silencePrimePending_.store(config_.primeWithSilence, std::memory_order_release);
     running_.store(false, std::memory_order_release);
     appliedSampleRate_.store(0, std::memory_order_release);
 
@@ -147,36 +147,26 @@ HRESULT AsioExclusiveSink::LoadDriver() noexcept {
     return S_OK;
 }
 
-HRESULT AsioExclusiveSink::ApplySampleRate() noexcept {
+HRESULT AsioExclusiveSink::TrySetDriverRate(std::uint32_t requested) noexcept {
     if (!driver_) return E_UNEXPECTED;
-    const auto requested = config_.format.sampleRate;
-
     const auto canSampleRate = driver_->canSampleRate(
         static_cast<asio::ASIOSampleRate>(requested));
     if (canSampleRate != asio::ASE_OK) {
-        NotifyDetail(L"asio sample rate rejected rate=" + std::to_wstring(requested) +
-                     L" asioError=" + std::to_wstring(canSampleRate));
-        NotifyLifecycle(WasapiSinkLifecycleEvent::AsioSampleRate,
-                        HResultFromAsio(canSampleRate));
         return ammod::audio::kBitPerfectFormatUnavailable;
     }
 
     asio::ASIOSampleRate current = 0.0;
     const bool read = driver_->getSampleRate(&current) == asio::ASE_OK;
     if (!read || static_cast<std::uint32_t>(current + 0.5) != requested) {
-        // setSampleRate resets the driver's clock. It must run while the
-        // transport is stopped and before createBuffers, which is exactly
-        // where Open calls it.
         const auto set = driver_->setSampleRate(static_cast<asio::ASIOSampleRate>(requested));
         if (set != asio::ASE_OK) {
             NotifyDetail(L"asio setSampleRate failed rate=" + std::to_wstring(requested) +
                          L" asioError=" + std::to_wstring(set));
-            NotifyLifecycle(WasapiSinkLifecycleEvent::AsioSampleRate, HResultFromAsio(set));
             return HResultFromAsio(set);
         }
-        // The driver may complete the clock change asynchronously.
         bool applied = false;
         for (int attempt = 0; attempt != 20; ++attempt) {
+            if (ammod::ProcessExiting()) return E_ABORT;
             current = 0.0;
             if (driver_->getSampleRate(&current) == asio::ASE_OK &&
                 static_cast<std::uint32_t>(current + 0.5) == requested) {
@@ -187,14 +177,43 @@ HRESULT AsioExclusiveSink::ApplySampleRate() noexcept {
         }
         if (!applied) {
             NotifyDetail(L"asio sample rate did not settle rate=" + std::to_wstring(requested));
-            NotifyLifecycle(WasapiSinkLifecycleEvent::AsioSampleRate, E_FAIL);
             return E_FAIL;
         }
     }
 
     const auto applied = static_cast<std::uint32_t>(current + 0.5);
     appliedSampleRate_.store(applied, std::memory_order_release);
-    NotifyDetail(L"asio sample rate applied rate=" + std::to_wstring(applied));
+    config_.format.sampleRate = applied;
+    return S_OK;
+}
+
+HRESULT AsioExclusiveSink::ApplySampleRate() noexcept {
+    if (!driver_) return E_UNEXPECTED;
+    const auto requested = config_.format.sampleRate;
+
+    HRESULT hr = TrySetDriverRate(requested);
+    if (FAILED(hr) && config_.allowResampling) {
+        constexpr std::array<std::uint32_t, 2> kFallbacks{48000u, 44100u};
+        for (const std::uint32_t fallback : kFallbacks) {
+            if (fallback == requested) continue;
+            hr = TrySetDriverRate(fallback);
+            if (SUCCEEDED(hr)) {
+                NotifyDetail(L"asio sample rate resampled fallback requested=" +
+                             std::to_wstring(requested) + L" applied=" +
+                             std::to_wstring(fallback));
+                break;
+            }
+        }
+    }
+
+    if (FAILED(hr)) {
+        NotifyDetail(L"asio sample rate rejected rate=" + std::to_wstring(requested));
+        NotifyLifecycle(WasapiSinkLifecycleEvent::AsioSampleRate, hr);
+        return hr;
+    }
+
+    NotifyDetail(L"asio sample rate applied rate=" +
+                 std::to_wstring(appliedSampleRate_.load(std::memory_order_acquire)));
     NotifyLifecycle(WasapiSinkLifecycleEvent::AsioSampleRate, S_OK);
     return S_OK;
 }
@@ -263,6 +282,7 @@ HRESULT AsioExclusiveSink::CreateDriverBuffers() noexcept {
         NotifyLifecycle(WasapiSinkLifecycleEvent::AsioBuffersCreated, HResultFromAsio(created));
         return HResultFromAsio(created);
     }
+    buffersCreated_ = true;
 
     try {
         interleaved_.assign(static_cast<std::size_t>(chosen) * kSupportedChannels, 0);
@@ -272,6 +292,9 @@ HRESULT AsioExclusiveSink::CreateDriverBuffers() noexcept {
     }
 
     bufferFrames_ = chosen;
+    WriteSilence(0);
+    WriteSilence(1);
+
     NotifyDetail(L"asio buffers created size=" + std::to_wstring(chosen) +
                  L" channels=" + std::to_wstring(kSupportedChannels) +
                  L" sampleType=" + std::to_wstring(driverSampleType_) +
@@ -281,10 +304,6 @@ HRESULT AsioExclusiveSink::CreateDriverBuffers() noexcept {
 }
 
 bool AsioExclusiveSink::ResolveSampleMode(std::uint16_t sourceBits) noexcept {
-    // The canonical PCM buffer is MSB-aligned: a 16-bit source occupies the top
-    // 16 bits and a 24-bit source the top 24 bits. Every 32-bit aligned ASIO
-    // layout therefore accepts it verbatim, and the packed layouts only need a
-    // byte-level shift.
     switch (driverSampleType_) {
     case asio::ASIOSTInt32LSB:
         sampleMode_ = SampleMode::Int32Aligned;
@@ -326,6 +345,7 @@ bool AsioExclusiveSink::ResolveSampleMode(std::uint16_t sourceBits) noexcept {
 }
 
 HRESULT AsioExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
+    if (ammod::ProcessExiting()) return E_ABORT;
     NotifyLifecycle(WasapiSinkLifecycleEvent::StartEnter, S_OK);
     const auto finish = [this](HRESULT result) noexcept {
         NotifyLifecycle(WasapiSinkLifecycleEvent::StartExit, result);
@@ -339,7 +359,12 @@ HRESULT AsioExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
     source_ = &source;
     waitingForSource_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
+    endOfStreamComplete_.store(false, std::memory_order_release);
+    eosDrainCallbacksRemaining_.store(0, std::memory_order_release);
     resumeBlocked_.store(false, std::memory_order_release);
+    WriteSilence(0);
+    WriteSilence(1);
+
     g_activeSink.store(this, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -353,20 +378,31 @@ HRESULT AsioExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
         return finish(HResultFromAsio(started));
     }
 
+    clientStarts_.fetch_add(1, std::memory_order_relaxed);
     state_.store(WasapiSinkState::Running, std::memory_order_release);
     NotifyLifecycle(WasapiSinkLifecycleEvent::AsioStarted, S_OK);
     return finish(S_OK);
 }
 
+void AsioExclusiveSink::Pause() noexcept {
+    Stop();
+}
+
 void AsioExclusiveSink::Stop() noexcept {
     const auto current = state_.load(std::memory_order_acquire);
     if (current != WasapiSinkState::Running && !running_.load(std::memory_order_acquire)) return;
+
+    running_.store(false, std::memory_order_release);
+    if (ammod::ProcessExiting()) {
+        g_activeSink.store(nullptr, std::memory_order_release);
+        source_ = nullptr;
+        state_.store(WasapiSinkState::Open, std::memory_order_release);
+        return;
+    }
+
     NotifyLifecycle(WasapiSinkLifecycleEvent::StopEnter, S_OK);
 
     HRESULT lifecycleResult = S_OK;
-    // Stop filling first so any in-flight callback writes silence rather than
-    // reading a source the caller is about to retire.
-    running_.store(false, std::memory_order_release);
     if (driver_) {
         const auto stopped = driver_->stop();
         NotifyLifecycle(WasapiSinkLifecycleEvent::AsioStopped, HResultFromAsio(stopped));
@@ -375,8 +411,6 @@ void AsioExclusiveSink::Stop() noexcept {
             lifecycleResult = HResultFromAsio(stopped);
         }
     }
-    // ASIOStop is synchronous with respect to the callbacks, so the sink is no
-    // longer reachable from the driver thread once it returns.
     g_activeSink.store(nullptr, std::memory_order_release);
 
     source_ = nullptr;
@@ -393,6 +427,18 @@ void AsioExclusiveSink::Close() noexcept {
         !driver_ && !comInitialized_) {
         return;
     }
+
+    if (ammod::ProcessExiting()) {
+        running_.store(false, std::memory_order_release);
+        g_activeSink.store(nullptr, std::memory_order_release);
+        source_ = nullptr;
+        driver_ = nullptr;
+        buffersCreated_ = false;
+        comInitialized_ = false;
+        state_.store(WasapiSinkState::Closed, std::memory_order_release);
+        return;
+    }
+
     NotifyLifecycle(WasapiSinkLifecycleEvent::CloseEnter, S_OK);
     Stop();
     ReleaseDriver();
@@ -407,10 +453,19 @@ void AsioExclusiveSink::Close() noexcept {
 }
 
 void AsioExclusiveSink::ReleaseDriver() noexcept {
+    if (ammod::ProcessExiting()) {
+        driver_ = nullptr;
+        buffersCreated_ = false;
+        comInitialized_ = false;
+        return;
+    }
     if (driver_) {
-        const auto disposed = driver_->disposeBuffers();
-        NotifyLifecycle(WasapiSinkLifecycleEvent::AsioBuffersDisposed,
-                        HResultFromAsio(disposed));
+        if (buffersCreated_) {
+            const auto disposed = driver_->disposeBuffers();
+            NotifyLifecycle(WasapiSinkLifecycleEvent::AsioBuffersDisposed,
+                            HResultFromAsio(disposed));
+            buffersCreated_ = false;
+        }
         driver_->Release();
         driver_ = nullptr;
     }
@@ -441,8 +496,6 @@ asio::ASIOTime* AsioExclusiveSink::BufferSwitchTimeInfoThunk(
 }
 
 void AsioExclusiveSink::SampleRateChangedThunk(asio::ASIOSampleRate rate) noexcept {
-    // Real-time thread. Only publish the value; the next non-real-time
-    // lifecycle path is responsible for reporting it.
     if (auto* sink = g_activeSink.load(std::memory_order_acquire)) {
         sink->appliedSampleRate_.store(static_cast<std::uint32_t>(rate + 0.5),
                                        std::memory_order_release);
@@ -485,10 +538,48 @@ void AsioExclusiveSink::FillBuffer(long bufferIndex) noexcept {
         return;
     }
 
+    if (endOfStreamSubmitted_.load(std::memory_order_acquire)) {
+        WriteSilence(bufferIndex);
+        auto remaining = eosDrainCallbacksRemaining_.load(std::memory_order_acquire);
+        if (remaining > 0) {
+            --remaining;
+            eosDrainCallbacksRemaining_.store(remaining, std::memory_order_release);
+        }
+        if (remaining == 0) {
+            endOfStreamComplete_.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (silencePrimePending_.exchange(false, std::memory_order_acq_rel)) {
+        WriteSilence(bufferIndex);
+        controlledSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
+        return;
+    }
+
     IIntegerPcmSource* source = source_;
-    if (!source->CanProvide(bufferFrames_)) {
+    const HRESULT prep = source->Prepare(bufferFrames_);
+    if (prep == kAudioSourceWouldBlock) {
         waitingForSource_.store(true, std::memory_order_release);
         sourceWaits_.fetch_add(1, std::memory_order_relaxed);
+        WriteSilence(bufferIndex);
+        return;
+    }
+    if (prep == S_FALSE) {
+        waitingForSource_.store(false, std::memory_order_release);
+        WriteSilence(bufferIndex);
+        endOfStreamSubmitted_.store(true, std::memory_order_release);
+        if (submittedFrames_.load(std::memory_order_acquire) == 0) {
+            endOfStreamComplete_.store(true, std::memory_order_release);
+        } else {
+            eosDrainCallbacksRemaining_.store(2, std::memory_order_release);
+        }
+        return;
+    }
+    if (FAILED(prep)) {
+        getBufferFailures_.fetch_add(1, std::memory_order_relaxed);
+        underruns_.fetch_add(1, std::memory_order_relaxed);
+        RecordError(prep);
         WriteSilence(bufferIndex);
         return;
     }
@@ -512,8 +603,6 @@ void AsioExclusiveSink::FillBuffer(long bufferIndex) noexcept {
     }
 
     if (written < bufferFrames_) {
-        // Terminal tail: the source ended mid-buffer. Zero the remainder
-        // instead of repeating the last frame.
         std::memset(interleaved_.data() +
                         static_cast<std::size_t>(written) * kSupportedChannels,
                     0,
@@ -566,7 +655,10 @@ void AsioExclusiveSink::FillBuffer(long bufferIndex) noexcept {
 
     submittedFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
     submittedBuffers_.fetch_add(1, std::memory_order_relaxed);
-    if (endOfStream) endOfStreamSubmitted_.store(true, std::memory_order_release);
+    if (endOfStream) {
+        endOfStreamSubmitted_.store(true, std::memory_order_release);
+        eosDrainCallbacksRemaining_.store(2, std::memory_order_release);
+    }
 }
 
 void AsioExclusiveSink::RecordError(HRESULT error) noexcept {
@@ -583,16 +675,21 @@ void AsioExclusiveSink::NotifyDetail(const std::wstring& text) noexcept {
 }
 
 WasapiSinkStats AsioExclusiveSink::Stats() const noexcept {
-    return WasapiSinkStats{
-        submittedFrames_.load(std::memory_order_acquire),
-        submittedBuffers_.load(std::memory_order_acquire),
-        controlledSilenceFrames_.load(std::memory_order_acquire),
-        sourceWaits_.load(std::memory_order_acquire),
-        underruns_.load(std::memory_order_acquire),
-        getBufferFailures_.load(std::memory_order_acquire),
-        releaseBufferFailures_.load(std::memory_order_acquire),
-        static_cast<HRESULT>(lastError_.load(std::memory_order_acquire)),
-    };
+    WasapiSinkStats stats{};
+    stats.submittedFrames = submittedFrames_.load(std::memory_order_acquire);
+    stats.submittedBuffers = submittedBuffers_.load(std::memory_order_acquire);
+    stats.controlledSilenceFrames = controlledSilenceFrames_.load(std::memory_order_acquire);
+    stats.sourceWaits = sourceWaits_.load(std::memory_order_acquire);
+    stats.underruns = underruns_.load(std::memory_order_acquire);
+    stats.getBufferFailures = getBufferFailures_.load(std::memory_order_acquire);
+    stats.releaseBufferFailures = releaseBufferFailures_.load(std::memory_order_acquire);
+    stats.lastError = static_cast<HRESULT>(lastError_.load(std::memory_order_acquire));
+    stats.clockReadResult = S_OK;
+    stats.clientStarts = clientStarts_.load(std::memory_order_acquire);
+    stats.startsBeforeFirstBuffer = 0;
+    stats.endOfStreamSubmitted = endOfStreamSubmitted_.load(std::memory_order_acquire);
+    stats.endOfStreamComplete = endOfStreamComplete_.load(std::memory_order_acquire);
+    return stats;
 }
 
 } // namespace ammod::audio_v2

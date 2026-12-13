@@ -2,9 +2,9 @@
 
 #include "BitPerfectVerifier.h"
 #include "ExactSampleMapper.h"
+#include "IntegerPcmSource.h"
 #include "LocalFloatIntegerizer.h"
 #include "PcmQueue.h"
-#include "SinkContract.h"
 
 #include <cstdint>
 
@@ -13,14 +13,11 @@ namespace ammod::audio_v2 {
 enum class PcmMappingPolicy : std::uint8_t {
     ExactSourceInteger = 0,
     LocalFloat32ToPcm32 = 1,
+    DecodedLossyFloat32ToPcm32 = 2,
 };
 
 struct QueuedPcmSourceStats final {
-    std::uint64_t mappedFrames{};
-    std::uint64_t queueUnderruns{};
     std::uint64_t mappingFailures{};
-    std::uint64_t continuityFailures{};
-    std::uint64_t verificationFailures{};
     std::uint64_t integerizedSamples{};
     std::uint64_t clippedSamples{};
     std::uint64_t nonFiniteSamples{};
@@ -52,6 +49,13 @@ public:
         return block && block->endOfStream && block->frames > blockOffsetFrames_;
     }
 
+    HRESULT Prepare(std::uint32_t capacityFrames) noexcept override {
+        if (capacityFrames == 0) return E_INVALIDARG;
+        if ((ended_ || queue_.EndOfStreamSealed()) &&
+            AvailableFrames() == 0) return S_FALSE;
+        return CanProvide(capacityFrames) ? S_OK : kAudioSourceWouldBlock;
+    }
+
     std::size_t AvailableFrames() const noexcept override {
         if (ended_) return 0;
         const auto queued = queue_.QueuedFrames();
@@ -60,6 +64,28 @@ public:
 
     HRESULT Fill(std::int32_t* destination, std::uint32_t capacityFrames,
                  std::uint32_t& writtenFrames, bool& endOfStream) noexcept override {
+        return FillInternal(destination, capacityFrames, writtenFrames, endOfStream, false);
+    }
+
+    // The SRC consumes one queue block at a time so it can finish a filter
+    // segment before a repeat/seek marker, without joining unrelated history.
+    // A successful short read here is intentional and is not the endpoint
+    // IIntegerPcmSource::Fill contract. With stopAtDiscontinuity, S_FALSE means
+    // a boundary was found and left unconsumed. Check and read share one front
+    // observation so a concurrently arriving marker cannot bypass the reset.
+    HRESULT ReadForResampling(std::int32_t* destination, std::uint32_t capacityFrames,
+                              std::uint32_t& writtenFrames, bool& endOfStream,
+                              bool stopAtDiscontinuity) noexcept {
+        return FillInternal(destination, capacityFrames, writtenFrames, endOfStream,
+                            true, stopAtDiscontinuity);
+    }
+
+    const QueuedPcmSourceStats& Stats() const noexcept { return stats_; }
+
+private:
+    HRESULT FillInternal(std::int32_t* destination, std::uint32_t capacityFrames,
+                         std::uint32_t& writtenFrames, bool& endOfStream,
+                         bool singleBlock, bool stopAtDiscontinuity = false) noexcept {
         writtenFrames = 0;
         endOfStream = false;
         if (!destination || capacityFrames == 0) return E_INVALIDARG;
@@ -78,21 +104,21 @@ public:
                     endOfStream = true;
                     return S_OK;
                 }
-                ++stats_.queueUnderruns;
                 // Preserve the recoverable-wait status. The sink preflights
                 // availability before GetBuffer, so this path is only a
                 // producer/consumer race or a direct source diagnostic call.
                 return kAudioSourceWouldBlock;
             }
             if (!ValidateBlock(*block)) {
-                ++stats_.continuityFailures;
                 return E_FAIL;
+            }
+            if (stopAtDiscontinuity && blockOffsetFrames_ == 0 && block->discontinuity) {
+                return S_FALSE;
             }
 
             const std::uint32_t available = block->frames - blockOffsetFrames_;
             if (available == 0) {
                 // A malformed block must never make the consumer spin.
-                ++stats_.continuityFailures;
                 return E_FAIL;
             }
 
@@ -103,7 +129,8 @@ public:
                                      kSupportedChannels;
             const auto outputOffset = static_cast<std::size_t>(writtenFrames) *
                                       kSupportedChannels;
-            if (mappingPolicy_ == PcmMappingPolicy::LocalFloat32ToPcm32) {
+            if (mappingPolicy_ == PcmMappingPolicy::LocalFloat32ToPcm32 ||
+                mappingPolicy_ == PcmMappingPolicy::DecodedLossyFloat32ToPcm32) {
                 LocalFloatIntegerizerStats integerizer{};
                 if (!IntegerizeLocalFloatInterleaved(
                         block->samples.data() + inputOffset,
@@ -129,14 +156,12 @@ public:
                 }
                 if (verifier_ && !verifier_->VerifyBlockSpan(
                         *block, blockOffsetFrames_, destination + outputOffset, take)) {
-                    ++stats_.verificationFailures;
                     return E_FAIL;
                 }
             }
 
             blockOffsetFrames_ += take;
             writtenFrames += take;
-            stats_.mappedFrames += take;
             if (blockOffsetFrames_ != block->frames) continue;
 
             const bool blockEnd = block->endOfStream;
@@ -147,13 +172,13 @@ public:
             firstBlock_ = false;
             if (blockEnd) {
                 if (queue_.Size() != 0) {
-                    ++stats_.continuityFailures;
                     return E_FAIL;
                 }
                 ended_ = true;
                 endOfStream = true;
                 return S_OK;
             }
+            if (singleBlock) break;
         }
         // If a producer seal landed exactly on a complete device period, the
         // loop exits at capacity before observing an empty queue. Mark that
@@ -166,10 +191,6 @@ public:
         return S_OK;
     }
 
-    const QueuedPcmSourceStats& Stats() const noexcept { return stats_; }
-    bool Ended() const noexcept { return ended_; }
-
-private:
     bool ValidateBlock(const PcmBlock& block) const noexcept {
         if (block.frames == 0 || block.frames > kMaxBlockFrames ||
             block.format != format_ || block.mediaGeneration != mediaGeneration_ ||

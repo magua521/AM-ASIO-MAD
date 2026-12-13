@@ -1,11 +1,12 @@
 #pragma once
 
-#include "AsioExclusiveSink.h"
 #include "AudioCoreGate.h"
 #include "AppleOutputGate.h"
 #include "BitPerfectVerifier.h"
 #include "PcmQueue.h"
 #include "QueuedPcmSource.h"
+#include "ResampledPcmSource.h"
+#include "AsioExclusiveSink.h"
 
 #include <atomic>
 #include <cstddef>
@@ -25,9 +26,7 @@ struct AudioCoreCoordinatorConfig final {
 };
 
 struct AudioCoreCoordinatorStats final {
-    std::uint64_t capturedBlocks{};
     std::uint64_t capturedFrames{};
-    std::uint64_t droppedBlocks{};
     std::uint64_t droppedFrames{};
     QueuedPcmSourceStats source{};
 };
@@ -70,24 +69,49 @@ public:
     bool ShouldSuppressNative() const noexcept;
     bool IsEnabled() const noexcept { return gate_.UiEnabled(); }
     AudioCoreGatePhase Phase() const noexcept { return gate_.Phase(); }
-    const AudioCoreGate& Gate() const noexcept { return gate_; }
-    const PcmFormat& Format() const noexcept {
+    // Requested output until the endpoint opens, then its negotiated format.
+    const PcmFormat& OutputFormat() const noexcept {
         return sink_.State() == WasapiSinkState::Closed ? config_.sink.format : sink_.Format();
+    }
+    const PcmFormat& SourceFormat() const noexcept { return sourceFormat_; }
+    bool IsSourceMappingExact() const noexcept {
+        return config_.mappingPolicy == PcmMappingPolicy::ExactSourceInteger;
+    }
+    bool IsResampling() const noexcept {
+        return sink_.State() != WasapiSinkState::Closed &&
+               sink_.Format().sampleRate != sourceFormat_.sampleRate;
+    }
+    bool IsReducingBitDepth() const noexcept {
+        return sink_.State() != WasapiSinkState::Closed &&
+            sink_.Format().validBits < EffectiveSourceValidBits(sourceFormat_);
+    }
+    bool IsConverting() const noexcept {
+        return sink_.State() != WasapiSinkState::Closed &&
+            RequiresPcmConversion(sourceFormat_, sink_.Format());
     }
     std::uint64_t MediaGeneration() const noexcept { return config_.mediaGeneration; }
     const AudioCoreCoordinatorStats Stats() const noexcept;
-    const BitPerfectVerifier& Verifier() const noexcept { return verifier_; }
     const AsioExclusiveSink& Sink() const noexcept { return sink_; }
     WasapiSinkState SinkState() const noexcept { return sink_.State(); }
-    bool SinkWaitingForSource() const noexcept { return sink_.WaitingForSource(); }
-    std::uint32_t SinkBufferFrames() const noexcept { return sink_.BufferFrames(); }
     void SetSinkResumeBlocked(bool blocked) noexcept { sink_.SetResumeBlocked(blocked); }
     std::size_t BufferedBlocks() const noexcept { return queue_ ? queue_->Size() : 0; }
     std::size_t BufferedFrames() const noexcept {
         return queue_ ? queue_->QueuedFrames() : 0;
     }
-    std::size_t AvailableFrames() const noexcept {
-        return source_ ? source_->AvailableFrames() : 0;
+    std::size_t PendingSourceFrames() const noexcept {
+        // Control-plane EOS checks are in source frames and must include the
+        // resampler's lookahead and staged output, even when the queue is empty.
+        const auto queued = source_ ? source_->AvailableFrames() : 0;
+        return queued + resampledSource_.PendingSourceFrames();
+    }
+    bool HasPendingAudio() const noexcept {
+        // Conversion may be moving the last queue block into private staging
+        // when the worker observes EOS. Always let it see the producer seal;
+        // independent queue/staging snapshots cannot prove that it is empty.
+        return PendingSourceFrames() != 0 ||
+            (sink_.State() != WasapiSinkState::Closed &&
+             (IsConverting() || sink_.Stats().submittedFrames != 0) &&
+             !sink_.EndOfStreamComplete());
     }
     bool SealEndOfStream() noexcept {
         if (!queue_) return false;
@@ -96,23 +120,25 @@ public:
         return true;
     }
     bool EndOfStreamSubmitted() const noexcept { return sink_.EndOfStreamSubmitted(); }
+    bool EndOfStreamComplete() const noexcept { return sink_.EndOfStreamComplete(); }
 
 private:
     bool PushResult(bool pushed, std::uint32_t frames) noexcept;
+    IIntegerPcmSource& ActiveSource() noexcept;
 
     AudioCoreGate gate_{};
     AppleOutputGate outputGate_;
     AudioCoreCoordinatorConfig config_{};
+    PcmFormat sourceFormat_{};
     AudioCoreGateToken token_{};
     std::unique_ptr<PcmQueue> queue_;
     std::optional<QueuedPcmSource> source_;
+    ResampledPcmSource resampledSource_;
     BitPerfectVerifier verifier_{};
     AsioExclusiveSink sink_{};
     HANDLE sourceReadyEvent_{};
     std::uint64_t nextSequence_{};
-    std::atomic<std::uint64_t> capturedBlocks_{};
     std::atomic<std::uint64_t> capturedFrames_{};
-    std::atomic<std::uint64_t> droppedBlocks_{};
     std::atomic<std::uint64_t> droppedFrames_{};
 };
 

@@ -4,14 +4,18 @@
 #include "ApplePcmTap.h"
 #include "AudioCoreConverterRegistry.h"
 #include "SinkContract.h"
+#include "../ProcessLifetime.h"
 
 #include <audioclient.h>
 #include <windows.h>
 
 #include <atomic>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace ammod::audio_v2 {
@@ -24,11 +28,14 @@ enum class AudioCoreRuntimeEvent : std::uint8_t {
     Telemetry,
 };
 
+struct AudioCoreRuntimeEventSnapshot;
+
 struct AudioCoreRuntimeCallbacks final {
     void* context{};
     void (*onEvent)(void* context, AudioCoreRuntimeEvent event, HRESULT result) noexcept{};
     void (*onSinkLifecycle)(void* context, WasapiSinkLifecycleEvent event,
                             HRESULT result) noexcept{};
+    SinkDetailCallback onSinkDetail{};
     HRESULT (*prepareNativeHandoff)(void* context, void* client) noexcept{};
     void (*finalizeNativeHandoff)(void* context, void* client) noexcept{};
     HRESULT (*resumeNativeAfterFailedHandoff)(void* context, void* client) noexcept{};
@@ -40,9 +47,14 @@ struct AudioCoreRuntimeCallbacks final {
     // Expensive per-sample verification is diagnostic-only. Production keeps
     // the exact mapper fail-closed but does not remap every sample a second time.
     bool deepDiagnostics{};
-    // Free-form sink diagnostics (driver name, negotiated sample rate, buffer
-    // size, sample type). Invoked only from non-real-time sink paths.
-    void (*onSinkDetail)(void* context, const wchar_t* text) noexcept{};
+    void (*onEventSnapshot)(void*, const AudioCoreRuntimeEventSnapshot&) noexcept{};
+    std::uint64_t (*captureEventContext)(void*) noexcept{};
+    void (*onEventBoundary)(void*, std::uint64_t) noexcept{};
+    // Nonblocking producer lease. A control callback may already own the P0
+    // lock; failure defers promotion to the worker instead of reversing locks.
+    bool (*tryAcquireProducer)(void*) noexcept{};
+    void (*releaseProducer)(void*) noexcept{};
+    void (*onConverterBound)(void*, void*) noexcept{};
 };
 
 struct AudioCorePcmFillStats final {
@@ -83,15 +95,48 @@ enum class AudioCorePcmRejectReason : std::uint8_t {
 };
 
 struct AudioCoreRuntimeStats final {
-    AudioCoreRuntimeEvent event{AudioCoreRuntimeEvent::Disabled};
-    AudioCoreGatePhase phase{AudioCoreGatePhase::Off};
-    bool uiEnabled{};
-    std::size_t bufferedBlocks{};
     std::size_t bufferedFrames{};
     AudioCoreCoordinatorStats coordinator{};
     ApplePcmTapStats tap{};
     WasapiSinkStats sink{};
     AudioCorePcmFillStats pcmFill{};
+};
+
+// Immutable diagnostic state captured with a Faulted event. Only read from the
+// already-published snapshot, so the fault dump never touches live runtime state
+// from another thread. This is the context needed to classify a teardown/EOF
+// race without asking the user to reproduce it.
+struct AudioCoreRuntimeDiagnostics final {
+    std::uint64_t eventEpoch{};
+    std::uint64_t mediaGeneration{};
+    void* boundConverter{};
+    void* graphConverter{};
+    void* graphUnit{};
+    void* graphOutputUnit{};
+    void* nativeClient{};
+    std::uint64_t latestSeekEpoch{};
+    std::uint32_t callbackDepth{};
+    bool graphBound{}, graphStarted{}, graphPaused{}, graphControlPending{};
+    bool userPauseIntent{}, resumePrebufferPending{}, resumeProducerPending{};
+    bool nativeInitialized{}, nativeStarted{};
+    bool playbackStateAvailable{}, observedPlaybackPlaying{}, seekFence{};
+    std::uint64_t observedPlaybackItem{};
+    bool streamingProducerDrainPending{}, endOfStreamDrainPending{};
+    void* streamingProducerDrainConverter{};
+    void* endOfStreamDrainConverter{};
+};
+
+struct AudioCoreRuntimeEventSnapshot final {
+    AudioCoreRuntimeEvent event{};
+    HRESULT result{S_OK};
+    std::uint64_t epoch{};
+    std::uint64_t contextToken{};
+    std::uint64_t mediaGeneration{};
+    void* converter{};
+    PcmFormat outputFormat{}, sourceFormat{};
+    bool resampled{}, reducingBitDepth{}, sourceMappingExact{}, converting{};
+    AudioCoreRuntimeStats stats{};
+    AudioCoreRuntimeDiagnostics diagnostics{};
 };
 
 // Production bridge for the v2 core. Hook entry points call the converter and
@@ -108,12 +153,21 @@ public:
 
     bool Start(const AudioCoreRuntimeCallbacks& callbacks) noexcept;
     void Stop() noexcept;
+    // Process exit: the worker thread and any lock holder may already have
+    // been terminated by ExitProcess. Stop() and the destructor then skip the
+    // join and the control mutex instead of hanging the exiting thread.
+    void AbandonForProcessExit() noexcept;
     void SetUiEnabled(bool enabled) noexcept;
+    void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
+    void SetAllowResampling(bool enabled) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
     // endpoint stream may run; they never modify or synthesize PCM samples.
-    void OnTransportPlayPause() noexcept;
+    void OnTransportPlayPause(std::uint64_t revision = 0) noexcept;
+    void OnTransportPlaybackState(std::uint64_t revision, bool playing,
+                                  std::uint64_t queueItem) noexcept;
+    void OnTransportPlaybackUnavailable(std::uint64_t revision) noexcept;
     void OnTransportSelectionArm(std::uint64_t epoch) noexcept;
     void OnTransportSkipArm(std::uint64_t epoch) noexcept;
     void OnTransportSkip(std::uint64_t epoch = 0) noexcept;
@@ -122,7 +176,8 @@ public:
 
     void OnConverterCreated(void* converter, const ApplePcmFormatView& source,
                             const ApplePcmFormatView& destination,
-                            std::uint64_t observationId) noexcept;
+                            std::uint64_t observationId,
+                            bool descriptorRefresh = false) noexcept;
     void OnConverterSourcePrecision(void* converter, std::uint32_t sourceBitDepth,
                                     std::uint32_t sampleRate,
                                     std::uint32_t channels) noexcept;
@@ -136,25 +191,16 @@ public:
     void OnAudioUnitInitialized(void* unit, void* candidateConverter,
                                 std::uint32_t sampleRate, std::uint32_t channels,
                                 std::uint32_t sourceBitDepth,
-                                std::uint64_t observationId = 0) noexcept;
+                                std::uint64_t observationId = 0,
+                                bool advisorySourcePrecision = false) noexcept;
     void OnAudioUnitStarted(void* unit) noexcept;
     void OnAudioUnitStopped(void* unit) noexcept;
-    void OnAudioUnitUninitialized(void* unit) noexcept;
+    void OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation = 0) noexcept;
 
     void OnNativeClientInitialized(void* client, const wchar_t* endpoint,
                                    AUDCLNT_SHAREMODE shareMode, DWORD flags,
                                    const WAVEFORMATEX* format, HRESULT result) noexcept;
     void OnNativeClientStarted(void* client, HRESULT result) noexcept;
-    // Called by the hook layer from NativeAudioClientProxy::Release(), while the
-    // proxy is still valid. The runtime caches that pointer as its
-    // exclusive-handoff target, so it must be dropped before the object is
-    // destroyed; otherwise a later activation could dereference freed memory.
-    //
-    // Returning true transfers the surviving reference to the runtime: the
-    // handed-off pump surface is kept alive so a recycled parent AudioUnit can
-    // keep rendering into it. The runtime owns that reference from then on and
-    // must give it back through DropRetainedSurface().
-    bool OnNativeClientReleased(void* client) noexcept;
     // Called before NativeRenderGateProxy stops its software pump. For a
     // natural streaming boundary it briefly keeps Apple's existing scheduler
     // alive so a pending decoder tail can reach the normal zero-packet EOF
@@ -175,6 +221,9 @@ public:
     bool OnPcmOutput(void* converter, const ApplePcmFormatView& format,
                      const ApplePcmBufferListView& list,
                      std::uint32_t producedPackets) noexcept;
+    // Called before the original decoder Fill. Only the identified pending
+    // successor is back-pressured, before it can consume encoded input.
+    bool ShouldDeferPcmPull(void* converter, std::uint32_t requestedFrames) noexcept;
 
     bool DestinationFormat(void* converter, ApplePcmFormatView& format) const noexcept;
 
@@ -218,76 +267,59 @@ public:
     // coordinator/SPSC lifetime directly.
     std::uint32_t NativePumpPeriodMs() const noexcept;
 
-    // Render-clock progress published by the hook layer's AudioUnit render
-    // observer. A bound and started graph whose counter has stopped advancing is
-    // the only direct evidence that Apple's scheduler is dead: every
-    // control-plane flag can still say the graph is live, because a parent
-    // AudioUnit that Apple recycled without re-initializing never creates the
-    // software client its IO thread needs. Real-time safe: one relaxed add.
-    AudioCoreRuntimeEvent LastEvent() const noexcept {
-        return lastEvent_.load(std::memory_order_acquire);
-    }
-    HRESULT LastError() const noexcept {
-        return static_cast<HRESULT>(lastError_.load(std::memory_order_acquire));
-    }
     AudioCoreRuntimeStats Stats() const noexcept;
-
-    // Control-plane snapshot of every condition that gates endpoint
-    // activation. It exists so that "UI intent on but never Active" is
-    // observable in the diagnostic telemetry instead of silent: without it a
-    // latched activation gate leaves no trace in the log at all.
-    struct GateSnapshot final {
-        bool uiEnabled{};
-        bool graphBound{};
-        bool graphStarted{};
-        bool nativeClientPresent{};
-        bool nativeInitialized{};
-        bool nativeStarted{};
-        bool seekFence{};
-        bool userPauseIntent{};
-        // The remaining states that can hold a graph back from binding or from
-        // activating. Without these a latched drain or a pending graph control
-        // looks exactly like a latched gate in the log.
-        bool endOfStreamDrain{};
-        bool producerDrain{};
-        bool graphControlPending{};
-        bool graphPaused{};
-        // A handed-off pump surface that Apple released but the runtime kept
-        // alive, so the graph still has a client identity to render through.
-        bool retainedSurface{};
-        AudioCoreGatePhase phase{AudioCoreGatePhase::Off};
-        std::size_t bufferedFrames{};
-        std::uint32_t requiredPrebufferFrames{};
-    };
-    GateSnapshot GateState() const noexcept;
-    // Hands the retained pump surface to the caller and forgets it. Used when
-    // IMMDevice::Activate failed with AUDCLNT_E_DEVICE_INVALIDATED: the retained
-    // surface is already a detached virtual pump, so it is a perfectly good
-    // answer to "give me a client" - and far better than re-enumerating, which
-    // hands back the same dead endpoint. Ownership of the reference transfers.
-    void* TakeRetainedSurface() noexcept;
-
     const AudioCoreCoordinator& Coordinator() const noexcept { return coordinator_; }
 
 private:
     static DWORD WINAPI WorkerThunk(void* context) noexcept;
     DWORD WorkerMain() noexcept;
 
-    void Wake() noexcept;
+    void Wake() const noexcept;
+    void WakeIfEventsPending() const noexcept;
+    // Emit captures identity and display data under the control lock. The
+    // worker (or Stop after joining it) dispatches immutable production
+    // snapshots outside that lock. Publication rechecks both event epoch and
+    // captured IPC context; the fault observer never touches the P0 producer.
+    // Legacy non-fault observers remain serialized with coordinator state.
     void Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept;
+    void FlushPendingEvents() const noexcept;
+    void AdvanceEventEpochLocked() noexcept;
+    bool EventCurrentLocked(const AudioCoreRuntimeEventSnapshot&) const noexcept;
+    void ArmPendingCaptureLocked(const ConverterRegistrationSnapshot&) noexcept;
+    void ClearPendingCaptureLocked() noexcept;
+    bool StagePendingPcm(const ConverterRegistrationSnapshot&, const ApplePcmFormatView&,
+                         const ApplePcmBufferListView&, std::uint32_t) noexcept;
+    bool PromotePendingPcmLocked(void*) noexcept;
+    // Scoped controlMutex_ ownership that wakes the worker on release when
+    // events were queued. Every controlMutex_ acquisition in the runtime goes
+    // through this type except the per-event lock inside FlushPendingEvents,
+    // which must not wake or flush recursively.
+    class ControlScope final {
+    public:
+        explicit ControlScope(const AudioCoreRuntime& runtime) noexcept
+            : runtime_(runtime), lock_(runtime.controlMutex_) {}
+        ~ControlScope() {
+            lock_.unlock();
+            runtime_.WakeIfEventsPending();
+        }
+        ControlScope(const ControlScope&) = delete;
+        ControlScope& operator=(const ControlScope&) = delete;
+
+    private:
+        const AudioCoreRuntime& runtime_;
+        std::unique_lock<std::mutex> lock_;
+    };
     void TryBindGraphLocked() noexcept;
     void TryActivateLocked() noexcept;
-    void TryResumePausedSinkLocked() noexcept;
+    void TryResumePausedSinkLocked(bool requireFreshProducer = false) noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
+    bool DirectSelectionPending() const noexcept;
+    bool RetireDirectSelectionLocked() noexcept;
     bool BeginEndOfStreamDrainLocked(void* converter, bool requireShortTail) noexcept;
-    void FinalizeEndOfStreamDrainLocked() noexcept;
-    void RetireCaptureLocked(bool keepGraph) noexcept;
-    void RetireGraphLocked(void* unit) noexcept;
-    // Gives back the reference the runtime took in OnNativeClientReleased(). The
-    // identity is cleared under the control mutex first, then the object is
-    // released with the mutex dropped so the proxy's own Release() callback can
-    // take it without deadlocking.
-    void DropRetainedSurface() noexcept;
+    HRESULT FinalizeEndOfStreamDrainLocked(HRESULT drainResult = S_OK) noexcept;
+    void RetireCompletedCaptureLocked(void* converter) noexcept;
+    void TryBindPendingGraphLocked() noexcept;
+    void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false) noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
@@ -296,13 +328,37 @@ private:
     std::atomic<bool> running_{};
     std::atomic<bool> uiEnabled_{};
     std::atomic<bool> workerStop_{};
+    std::atomic<bool> abandoned_{};
+    std::atomic<std::uint32_t> hardwareBufferMs_{20};
+    std::atomic<bool> allowResampling_{};
     HANDLE wakeEvent_{};
     HANDLE workerThread_{};
 
     mutable std::mutex controlMutex_;
+    mutable std::mutex pendingEventMutex_;
+    mutable std::array<AudioCoreRuntimeEventSnapshot, 64> pendingEvents_{};
+    mutable std::size_t pendingEventCount_{};
+    mutable std::optional<AudioCoreRuntimeEventSnapshot> overflowFault_;
+    mutable std::mutex dispatchMutex_;
+    std::uint64_t eventEpoch_{1};
     AudioCoreConverterRegistry registry_{};
-    AudioCoreCoordinator coordinator_{};
+    ammod::ProcessLifetimeOwner<AudioCoreCoordinator> coordinatorOwner_;
+    AudioCoreCoordinator& coordinator_;
     ApplePcmTap tap_;
+
+    struct PendingCapture final {
+        void* converter{};
+        std::uint64_t registrationId{};
+        PcmFormat format{};
+        PcmQueue queue{256};
+        std::uint64_t sequence{}, nextFrame{};
+        std::atomic<bool> failed{};
+    };
+    std::unique_ptr<PendingCapture> pendingCaptureOwner_;
+    std::atomic<PendingCapture*> pendingCapture_{};
+    std::atomic<void*> pendingDeferredConverter_{};
+    bool pendingCaptureAllocationFailed_{};
+    bool pendingProducerLeaseHeld_{};
 
     std::atomic<std::uint32_t> callbackDepth_{};
     std::atomic<void*> boundConverter_{};
@@ -320,34 +376,35 @@ private:
     bool graphPaused_{};
     bool graphControlPending_{};
     bool userPauseIntent_{};
-    // Which track the pause was taken on. A pause is a statement about the item
-    // that was playing, so it must not ride along to the next one. Comparing the
-    // converter catches every path that reaches a new track, including the ones
-    // that produce no skip/selection gesture at all.
-    void* pauseIntentConverter_{};
+    bool resumePrebufferPending_{};
+    bool resumeProducerPending_{};
+    std::uint64_t resumeProducerFrames_{};
+    bool nativeStartedAfterUserPause_{};
+    std::uint64_t latestPlaybackStateRevision_{};
+    bool playbackStateAvailable_{};
+    bool observedPlaybackPlaying_{};
+    std::uint64_t observedPlaybackItem_{}, pausedPlaybackItem_{}, pausedPlaybackGeneration_{};
     bool seekFence_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
+    struct SeekRebuild final {
+        void* unit{};
+        std::uint32_t sampleRate{};
+        std::uint64_t lastObservation{};
+        std::uint64_t lastRegistration{};
+    } seekRebuild_{};
     bool nativeInitialized_{};
     bool nativeStarted_{};
     bool graphBound_{};
-    // Identity of the client the runtime handed off into pump mode. Only that
-    // client's surface may be retained: any other client reaching zero
-    // references is Apple genuinely tearing a stream down.
-    void* handoffClient_{};
-    // The handed-off pump surface the runtime owns a reference to. Held so a
-    // recycled parent AudioUnit keeps a valid render surface instead of a
-    // dangling one. Kept lock-free because the worker drains it off the
-    // control thread.
-    std::atomic<void*> retainedSurface_{};
-    // Set only while DropRetainedSurface() is releasing an already-retained
-    // object, so the proxy's synchronous Release() callback knows the runtime is
-    // the one dropping it and must not try to retain it a second time.
-    std::atomic<bool> droppingRetained_{};
-    // When the surface was retained, so the worker can age it out on a timer
-    // instead of dropping it the instant the gate goes Off - which is exactly
-    // what a pause does, and exactly when the surface is about to be needed.
-    ULONGLONG retainedSinceTick_{};
+    // Earned only when a distinct, observed successor is blocked by an old
+    // producer/endpoint drain. Consumed once after natural retirement; ordinary
+    // cancellation must never turn an unbound old graph into a retry request.
+    struct PendingGraphBind final {
+        void* unit{};
+        void* converter{};
+        std::uint64_t observationId{};
+        std::uint64_t registrationId{};
+    } pendingGraphBind_{};
     // Streaming native Stop is not decoder EOF. Hold the current generation
     // across AudioUnit Stop/Uninitialize while HookDll synchronously flushes
     // the still-live P0 converter to producedPackets==0.
@@ -361,6 +418,7 @@ private:
     std::atomic<void*> streamingEofCandidateConverter_{};
     bool endOfStreamDrainPending_{};
     void* endOfStreamDrainConverter_{};
+    void* endOfStreamDrainUnit_{};
     std::atomic<std::uint64_t> directSelectionArmEpoch_{};
     std::atomic<std::uint64_t> directSelectionArmGeneration_{};
     std::atomic<std::uint64_t> transportSkipArmEpoch_{};
@@ -374,18 +432,11 @@ private:
     std::uint32_t requiredPrebufferFrames_{};
     std::wstring nativeEndpoint_;
     ULONGLONG nextTelemetryTick_{};
-    // Separate cadence for the "UI on, not yet Active" gate report. It must not
-    // share nextTelemetryTick_: the Active path resets that one to 0 on every
-    // non-Active pass, which is exactly the state that needs reporting. Kept
-    // atomic because the UI-enable edge arms it without the control mutex.
-    std::atomic<ULONGLONG> nextGateTelemetryTick_{};
     // Read-only classifier snapshots continue while the UI switch is Off.
     // This is deliberately separate from the Active telemetry tick so an
     // observer-only run never arms the v2 graph or endpoint.
     ULONGLONG nextDiagnosticTelemetryTick_{};
 
-    std::atomic<AudioCoreRuntimeEvent> lastEvent_{AudioCoreRuntimeEvent::Disabled};
-    std::atomic<LONG> lastError_{S_OK};
     // A decoder cookie may arrive before its float32 P0 converter is
     // registered (or on a different converter handle).  Keep the latest
     // validated precision so a later registration can inherit it.

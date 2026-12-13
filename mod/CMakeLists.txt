@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 0.1.0 LANGUAGES CXX RC)
+project(AMExclusive VERSION 1.9.0 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -8,6 +8,13 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Explicit build/run only: this probe acquires the default audio endpoint.
+add_executable(am_exclusive_drain_probe EXCLUDE_FROM_ALL
+  tests/WasapiDrainProbe.cpp src/audio_v2/WasapiExclusiveSink.cpp)
+target_include_directories(am_exclusive_drain_probe PRIVATE src)
+target_compile_definitions(am_exclusive_drain_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(am_exclusive_drain_probe PRIVATE ole32 uuid avrt)
 
 include(FetchContent)
 FetchContent_Declare(
@@ -18,9 +25,24 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(minhook)
 
-set(APPLE_MUSIC_PACKAGE_DIR
-    "C:/Program Files/WindowsApps/AppleInc.AppleMusicWin_1.1540.23042.0_x64__nzyj5cx40ttqa"
-    CACHE PATH "Supported Apple Music package used to generate WinUI projections")
+# Apple Music package that supplies the WinUI metadata used for the UI projection.
+# Apple regenerates the package directory with every release, so a pinned path
+# goes stale as soon as the user updates Apple Music; auto-detect the newest
+# installed package unless the caller pins one explicitly.
+set(APPLE_MUSIC_PACKAGE_DIR "" CACHE PATH "Apple Music package used to generate WinUI projections (auto-detected when empty)")
+if(NOT APPLE_MUSIC_PACKAGE_DIR)
+  file(GLOB _apple_music_package_dirs
+    "$ENV{ProgramW6432}/WindowsApps/AppleInc.AppleMusicWin_1.*_x64__nzyj5cx40ttqa"
+    "$ENV{ProgramFiles}/WindowsApps/AppleInc.AppleMusicWin_1.*_x64__nzyj5cx40ttqa")
+  if(_apple_music_package_dirs)
+    list(SORT _apple_music_package_dirs COMPARE NATURAL ORDER DESCENDING)
+    list(GET _apple_music_package_dirs 0 APPLE_MUSIC_PACKAGE_DIR)
+    message(STATUS "Auto-detected Apple Music package: ${APPLE_MUSIC_PACKAGE_DIR}")
+  endif()
+endif()
+if(NOT APPLE_MUSIC_PACKAGE_DIR)
+  message(FATAL_ERROR "Apple Music package not found; pass -DAPPLE_MUSIC_PACKAGE_DIR=<package directory>")
+endif()
 find_program(CPPWINRT_EXECUTABLE cppwinrt.exe)
 if(NOT CPPWINRT_EXECUTABLE)
   file(GLOB CPPWINRT_CANDIDATES
@@ -51,14 +73,15 @@ add_library(am_exclusive_hook SHARED
   src/HookDll.cpp
   src/IpcTransport.cpp
   src/LosslessQualityLock.cpp
-  src/audio_v2/AsioExclusiveSink.cpp
   src/audio_v2/AudioCoreCoordinator.cpp
   src/audio_v2/AudioCoreRuntime.cpp
-  src/audio_v2/NativeRenderGateProxy.cpp)
+  src/audio_v2/NativeRenderGateProxy.cpp
+  src/audio_v2/ResampledPcmSource.cpp
+  src/audio_v2/AsioExclusiveSink.cpp)
 target_include_directories(am_exclusive_hook PRIVATE
   src "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rigtorp-SPSCQueue/include")
 target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt propsys)
+target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
 
 add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp)
@@ -150,3 +173,21 @@ install(TARGETS
   RUNTIME DESTINATION .
   LIBRARY DESTINATION .)
 install(FILES config/am-exclusive.ini DESTINATION .)
+
+# Use the declared project version for every PE, including the self-contained
+# installer. VERSIONINFO identifies the files; it is not a digital signature.
+function(am_add_version_info target filename description description_zh filetype)
+  set(AM_INTERNAL_NAME "${target}")
+  set(AM_FILE_NAME "${filename}")
+  set(AM_FILE_DESCRIPTION "${description}")
+  set(AM_FILE_DESCRIPTION_ZH "${description_zh}")
+  set(AM_FILE_TYPE "${filetype}")
+  set(resource "${CMAKE_CURRENT_BINARY_DIR}/generated/version/${target}.rc")
+  configure_file(src/VersionInfo.rc.in "${resource}" @ONLY)
+  target_sources(${target} PRIVATE "${resource}")
+endfunction()
+am_add_version_info(am_exclusive_hook "am-exclusive-hook.dll" "AMExclusive audio hook" "AMExclusive 音频模块" VFT_DLL)
+am_add_version_info(am_exclusive_ui "am-exclusive-ui.dll" "AMExclusive user interface" "AMExclusive 用户界面" VFT_DLL)
+am_add_version_info(am_exclusive_media_control "am_exclusive_media_control.exe" "AMExclusive media session control" "AMExclusive 媒体会话控制" VFT_APP)
+am_add_version_info(am_exclusive_broker "am-exclusive-broker.exe" "AMExclusive Apple Music companion" "AMExclusive Apple Music 伴生程序" VFT_APP)
+am_add_version_info(am_exclusive_setup "AMExclusive-Setup.exe" "AMExclusive installer" "AMExclusive 安装程序" VFT_APP)
